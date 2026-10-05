@@ -324,6 +324,26 @@ static void anim_felony(Leds *leds, const LedStrip *strip, const LedBar *bar, fl
     }
 }
 
+static void anim_checkers(Leds *leds, const LedStrip *strip, const LedBar *bar, float time) {
+    const uint8_t zone_count = (strip->length + 1) / 2;
+    const uint8_t middle_zone = zone_count / 2;
+    const uint8_t phase = fmodf(time, 2.0f) >= 1.0f;
+    uint8_t zone_start = 0;
+
+    for (uint8_t zone = 0; zone < zone_count; ++zone) {
+        uint8_t zone_length = 2;
+        if (strip->length % 2 != 0 && zone == middle_zone) {
+            ++zone_length;
+        }
+
+        uint32_t color = (zone + phase) % 2 == 0 ? colors[bar->color1] : colors[bar->color2];
+        strip_set_color_range(
+            leds, strip, color, strip->brightness, 1.0f, zone_start, zone_start + zone_length
+        );
+        zone_start += zone_length;
+    }
+}
+
 static void anim_rainbow_cycle(Leds *leds, const LedStrip *strip, float time) {
     const uint8_t count = 10;
     const float segment = 255.0f / count;
@@ -371,6 +391,9 @@ static void led_strip_animate(Leds *leds, const LedStrip *strip, const LedBar *b
         break;
     case LED_ANIM_FELONY:
         anim_felony(leds, strip, bar, time);
+        break;
+    case LED_ANIM_CHECKERS:
+        anim_checkers(leds, strip, bar, time);
         break;
     case LED_ANIM_RAINBOW_CYCLE:
         anim_rainbow_cycle(leds, strip, time);
