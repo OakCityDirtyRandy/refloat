@@ -169,6 +169,7 @@ static void main_freq_update_reconfigure(float frequency) {
 static void imu_freq_update_reconfigure(float frequency) {
     Data *d = (Data *) ARG;
 
+    balance_filter_configure(&d->balance_filter, &d->float_conf, frequency);
     motor_control_configure(&d->motor_control, &d->float_conf, frequency);
     pid_configure(&d->pid, frequency);
     booster_configure(&d->booster, frequency);
@@ -178,8 +179,6 @@ static void imu_freq_update_reconfigure(float frequency) {
 }
 
 static void reconfigure(Data *d) {
-    balance_filter_configure(&d->balance_filter, &d->float_conf);
-
     main_freq_update_reconfigure(d->main_freq_tracker.filter_frequency);
     imu_freq_update_reconfigure(d->imu_freq_tracker.filter_frequency);
 
@@ -265,6 +264,8 @@ static void engage(Data *d) {
 
     state_engage(&d->state);
     timer_refresh(&d->time, &d->time.engage_timer);
+    timer_refresh(&d->time, &d->fault_switch_timer);
+    timer_refresh(&d->time, &d->fault_switch_half_timer);
     data_recorder_trigger(&d->data_record, true);
 }
 
@@ -292,6 +293,10 @@ static float get_setpoint_adjustment_speed(Data *d) {
 
 bool can_engage(const Data *d) {
     if (d->state.charging) {
+        return false;
+    }
+
+    if (!imu_data_settled(&d->imu, &d->time)) {
         return false;
     }
 
@@ -743,7 +748,7 @@ static void imu_ref_callback(float *acc, float *gyro, float *mag, float dt) {
 
     frequency_tracker_update(&d->imu_freq_tracker, dt);
 
-    imu_update(&d->imu, &d->balance_filter, &d->state);
+    imu_update(&d->imu, &d->balance_filter, &d->state, &d->time);
 
     if (d->state.state == STATE_RUNNING) {
         pid_control(d, dt);
@@ -833,9 +838,26 @@ static void refloat_thd(void *arg) {
         bms_update(&d->bms, &d->float_conf.bms, &d->time);
 
         motor_data_evaluate_alerts(&d->motor, &d->alert_tracker, &d->time);
+
+        if (imu_check_timeout(&d->imu, &d->time)) {
+            if (d->state.state == STATE_RUNNING) {
+                state_stop(&d->state, STOP_IMU_TIMEOUT);
+                data_recorder_trigger(&d->data_record, false);
+            }
+            // The IMU callback which normally applies motor control is dead,
+            // apply it from here. When the callback resumes, both threads may
+            // call this concurrently for up to one loop tick (benign).
+            motor_control_apply(
+                &d->motor_control, d->motor.abs_erpm_smooth.value, d->state.state, &d->time
+            );
+            alert_tracker_add(&d->alert_tracker, &d->time, ALERT_IMU_TIMEOUT, 0);
+        }
+
         alert_tracker_finalize(&d->alert_tracker, &d->time);
         if (alert_tracker_is_alert_active(&d->alert_tracker, ALERT_FW_FAULT)) {
             d->beep_reason = BEEP_FW_FAULT;
+        } else if (alert_tracker_is_alert_active(&d->alert_tracker, ALERT_IMU_TIMEOUT)) {
+            d->beep_reason = BEEP_ERROR;
         }
 
         // Control Loop State Logic
@@ -896,10 +918,11 @@ static void refloat_thd(void *arg) {
                 d->setpoint_target,
                 get_setpoint_adjustment_speed(d) * dt
             );
-            d->setpoint = d->setpoint_target_interpolated;
+
+            float setpoint = d->setpoint_target_interpolated;
 
             remote_update(&d->remote, &d->state, &d->float_conf, dt);
-            d->setpoint += d->remote.setpoint.value;
+            setpoint += d->remote.setpoint.value;
 
             if (!d->state.darkride) {
                 if (!d->state.wheelslip) {
@@ -915,25 +938,29 @@ static void refloat_thd(void *arg) {
                     &d->motor,
                     &d->atr,
                     d->state.wheelslip,
-                    d->setpoint - d->imu.balance_pitch,
+                    setpoint - d->imu.balance_pitch,
                     dt
                 );
                 turn_tilt_update(&d->turn_tilt, &d->motor, &d->float_conf, d->state.wheelslip, dt);
 
-                d->setpoint += d->noseangling_interpolated;
-                d->setpoint += d->turn_tilt.setpoint.value;
+                setpoint += d->noseangling_interpolated;
+                setpoint += d->turn_tilt.setpoint.value;
 
                 // aggregated torque tilts:
                 // if signs match between torque tilt and ATR + brake tilt, use the more significant
                 // one if signs do not match, they are simply added together
                 float ab_offset = d->atr.setpoint.value + d->brake_tilt.setpoint.value;
                 if (sign(ab_offset) == sign(d->torque_tilt.setpoint.value)) {
-                    d->setpoint += sign(ab_offset) *
+                    setpoint += sign(ab_offset) *
                         fmaxf(fabsf(ab_offset), fabsf(d->torque_tilt.setpoint.value));
                 } else {
-                    d->setpoint += ab_offset + d->torque_tilt.setpoint.value;
+                    setpoint += ab_offset + d->torque_tilt.setpoint.value;
                 }
             }
+
+            // The setpoint is used in the IMU callback and therefore needs to
+            // be set only once, otherwise it'll race
+            d->setpoint = setpoint;
 
             break;
         case (STATE_READY):
@@ -1114,9 +1141,16 @@ static void aux_thd(void *arg) {
     }
 
     time_t motor_config_refresh_timer = 0;
+    int imu_sample_rate = VESC_IF->get_cfg_int(CFG_PARAM_IMU_sample_rate);
 
     while (!VESC_IF->should_terminate()) {
         bool running = d->state.state == STATE_RUNNING;
+
+        int new_imu_sample_rate = VESC_IF->get_cfg_int(CFG_PARAM_IMU_sample_rate);
+        if (new_imu_sample_rate != imu_sample_rate) {
+            imu_sample_rate = new_imu_sample_rate;
+            frequency_tracker_recalibrate(&d->imu_freq_tracker, imu_sample_rate, &d->time);
+        }
 
         frequency_tracker_check(
             &d->main_freq_tracker, running, &d->time, &main_freq_update_reconfigure
@@ -1195,7 +1229,7 @@ static void data_init(Data *d) {
     balance_filter_init(&d->balance_filter);
 
     motor_data_init(&d->motor);
-    imu_init(&d->imu);
+    imu_init(&d->imu, &d->time);
     pid_init(&d->pid);
     motor_control_init(&d->motor_control);
 
@@ -1630,6 +1664,55 @@ static void cmd_runtime_tune(Data *d, unsigned char *cfg, int len) {
             d->float_conf.atr.filter.on_speed_limit = h1 * 2;
             d->float_conf.atr.filter.off_speed_limit = h2 * 2;
         }
+    }
+    if (len >= 26) {
+        d->float_conf.atr.filter.time_constant = (float) max(1, cfg[19]) / 100.0f;
+        d->float_conf.atr.filter.on_speed_time_constant = (float) max(1, cfg[20]) / 100.0f;
+        d->float_conf.atr.filter.off_speed_time_constant = (float) max(1, cfg[21]) / 100.0f;
+        d->float_conf.torque_tilt.filter.time_constant = (float) max(1, cfg[22]) / 100.0f;
+        d->float_conf.torque_tilt.filter.on_speed_time_constant = (float) max(1, cfg[23]) / 100.0f;
+        d->float_conf.torque_tilt.filter.off_speed_time_constant = (float) max(1, cfg[24]) / 100.0f;
+        d->float_conf.turn_tilt.filter.time_constant = (float) max(1, cfg[25]) / 100.0f;
+    }
+    if (len >= 94) {
+        // Full resolution values, override the coarse ones above. Encoded like in settings.xml
+        // (integers as uint16) and clamped to its limits.
+        RefloatConfig *c = &d->float_conf;
+        int32_t i = 26;
+        c->kp = clampf(buffer_get_float16(cfg, 10, &i), 0, 60);
+        c->kp2 = clampf(buffer_get_float16(cfg, 100, &i), 0, 3);
+        c->ki = clampf(buffer_get_float16(cfg, 100000, &i), 0, 0.3f);
+        c->ki_limit = clampf(buffer_get_float16(cfg, 10, &i), 0, 500);
+        c->mahony_kp = clampf(buffer_get_float16(cfg, 10000, &i), 0.2f, 3);
+        c->mahony_kp_roll = clampf(buffer_get_float16(cfg, 10000, &i), 0, 3);
+        c->kp_brake = clampf(buffer_get_float16(cfg, 100, &i), 0.2f, 3);
+        c->kp2_brake = clampf(buffer_get_float16(cfg, 100, &i), 0, 3);
+        c->torquetilt_strength = clampf(buffer_get_float16(cfg, 1000, &i), 0, 1);
+        c->torquetilt_strength_regen = clampf(buffer_get_float16(cfg, 1000, &i), 0, 1);
+        c->torquetilt_start_current = clampf(buffer_get_float16(cfg, 100, &i), 0, 100);
+        c->torquetilt_angle_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 30);
+        c->torque_tilt.filter.on_speed_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 100);
+        c->torque_tilt.filter.off_speed_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 100);
+        c->turntilt_strength = clampf(buffer_get_float16(cfg, 100, &i), -30, 30);
+        c->turntilt_angle_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 30);
+        c->turntilt_start_erpm = clampf(buffer_get_uint16(cfg, &i), 100, 10000);
+        c->turntilt_erpm_boost = clampf(buffer_get_uint16(cfg, &i), 0, 10000);
+        c->turntilt_erpm_boost_end = clampf(buffer_get_uint16(cfg, &i), 100, 50000);
+        c->turntilt_yaw_aggregate = clampf(buffer_get_uint16(cfg, &i), 50, 180);
+        c->turntilt_start_angle = clampf(buffer_get_float16(cfg, 100, &i), 0, 45);
+        c->atr_strength_up = clampf(buffer_get_float16(cfg, 1000, &i), 0, 3.5f);
+        c->atr_strength_down = clampf(buffer_get_float16(cfg, 1000, &i), 0, 3.5f);
+        c->atr_threshold_up = clampf(buffer_get_float16(cfg, 100, &i), 0, 5);
+        c->atr_threshold_down = clampf(buffer_get_float16(cfg, 100, &i), 0, 5);
+        c->atr_speed_boost = clampf(buffer_get_float16(cfg, 10000, &i), -1, 1);
+        c->atr_angle_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 30);
+        c->atr.filter.on_speed_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 100);
+        c->atr.filter.off_speed_limit = clampf(buffer_get_float16(cfg, 100, &i), 0, 100);
+        c->atr.transition_boost = clampf(buffer_get_float16(cfg, 1000, &i), 1, 4);
+        c->atr_amps_accel_ratio = clampf(buffer_get_float16(cfg, 100, &i), 5, 30);
+        c->atr_amps_decel_ratio = clampf(buffer_get_float16(cfg, 100, &i), 4, 30);
+        c->braketilt_strength = clampf(buffer_get_float16(cfg, 100, &i), 0, 20);
+        c->braketilt_lingering = clampf(buffer_get_float16(cfg, 1000, &i), 1, 5);
     }
 
     reconfigure(d);
@@ -2156,7 +2239,7 @@ static void cmd_realtime_data(Data *d, uint8_t *buf, int len) {
     add_rt_item(buffer, &ind, mask1, RT_MASK1_REMOTE_SETPOINT, d->remote.setpoint.value, use_f32);
     add_rt_item(buffer, &ind, mask1, RT_MASK1_BALANCE_CURRENT, d->balance_current.value, use_f32);
     add_rt_item(
-        buffer, &ind, mask1, RT_MASK1_LOOP_FREQUENCY, d->imu_freq_tracker.frequency.value, use_f32
+        buffer, &ind, mask1, RT_MASK1_LOOP_FREQUENCY, d->imu_freq_tracker.frequency, use_f32
     );
 
     // MASK2
